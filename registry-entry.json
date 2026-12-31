@@ -1,0 +1,12 @@
+{
+  "package": "magpie-aipy",
+  "name": "爱派 AiPy",
+  "providers": [
+    "aipy"
+  ],
+  "summary": {
+    "en": "AiPy (Trustoken) for magpie: four sign-in options, live models with pricing, 灵石 balance, auto check-in, daily tasks, activities, and membership levels.",
+    "zh": "爱派 AiPy（Trustoken）：四种登录、带单价的实时模型目录、灵石余额、自动签到、每日任务、活动与会员等级。"
+  }
+}
+
