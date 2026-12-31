@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-aipy",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "description": "爱派 AiPy（Trustoken）for magpie —— 四种登录、带单价的实时模型目录、灵石余额、自动签到、每日任务、活动中心与会员等级。",
   "type": "module",
   "main": "./index.mjs",

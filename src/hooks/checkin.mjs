@@ -212,21 +212,58 @@ export function nextBeijing8(now = Date.now()) {
   return open
 }
 
+/** 次日北京时间 00:20（epoch ms） */
+export function nextBeijing0020(now = Date.now()) {
+  const bj = new Date(now + 8 * 3600_000)
+  let t = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 16, 20, 0, 0)
+  // 北京 00:20 = UTC 前一日 16:20
+  const today0020Utc = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 16, 20, 0, 0) - 86400_000
+  t = today0020Utc > now ? today0020Utc : today0020Utc + 86400_000
+  return t
+}
+
+/** 429/限流退避时刻：>= now+1h，且不超过次日北京时间 00:20（若次日 00:20 距今不足 1h 则取次日 00:20 或至少 +1h 的较小合理值） */
+export function rateLimitUntil(now = Date.now(), retryAfterSec = 0) {
+  const target = nextBeijing0020(now)
+  const want = Math.max(now + 3600_000, retryAfterSec > 0 ? now + retryAfterSec * 1000 : 0)
+  // 保证 >= now+1h 优先；若 want 超过次日 00:20，落在次日 00:20（跨日重置点）；
+  // 若 nextBeijing0020 距 now 不足 1h（23:20–00:20 深夜），退避 now+1h（仍在签到窗口外，不扰民）。
+  if (target < now + 3600_000) return now + 3600_000
+  return Math.min(want, target)
+}
+
+/** 普通任务结算未完：20–40 分钟后重查（带随机抖动） */
+export function settleRetryUntil(now = Date.now(), rand = Math.random()) {
+  return now + Math.floor((20 + rand * 20) * 60_000)
+}
+
+function isRateLimitError(e) {
+  if (!e) return false
+  if (Number(e.status) === 429) return true
+  return /限流|频率|请求过多|rate.?limit|too many requests|429/i.test(String(e.message || e))
+}
+
+function retryAfterSecOf(e) {
+  const n = Number(e?.retryAfter ?? e?.retry_after ?? 0)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
 export function makeCheckin(c, deps = {}) {
   // 测试注入 noop，避免夹具写进真实 ~/.cache/magpie（r29：u1 夹具污染事故）
   const backup = deps.backup ?? backupAuth
   return async (getAuth, _provider, opts = {}) => {
     const auth = await getAuth()
     const signal = opts?.signal
-    if (!auth) return { outcome: "inactive", message: "未登录" }
+    const earlyTomorrow = nextBeijing0020()
+    if (!auth) return { outcome: "inactive", signIn: "kept", until: earlyTomorrow, message: "未登录" }
     if (auth.type === "api") {
-      return { outcome: "ineligible", message: "API Key 登录不参与签到；请用手机号验证码登录" }
+      return { outcome: "ineligible", signIn: "kept", until: earlyTomorrow, message: "API Key 登录不参与签到；请用手机号验证码登录" }
     }
 
     const token = auth.accountToken || auth.refresh
     const uid = auth.uid
     const apiKey = auth.key || auth.apiKey || auth.access
-    if (!token) return { outcome: "inactive", message: "没有账号 token，请重新登录" }
+    if (!token) return { outcome: "action_required", signIn: "kept", until: earlyTomorrow, message: "没有账号 token，请重新登录" }
 
     // 自愈备份（r29）：备份只在登录路径写——备份代码引入前导入的老号永远没有备份，
     // 「从备份恢复」对它们无物可找。签到每天必跑，凭据齐全就补写一份（覆盖旧备份保持新鲜），
@@ -241,6 +278,13 @@ export function makeCheckin(c, deps = {}) {
     let phoneBind = false
     let checkinFailed = false
     let gateUntil = 0
+    let checkinReward = 0
+    let taskReward = 0
+    let taskClaims = 0
+    let rateLimited = false
+    let rateRetryAfterSec = 0
+    let settlePending = false
+    let lastFailReason = ""
 
     try {
       // ── ① 签到 ───────────────────────────────────────────────────
@@ -289,6 +333,7 @@ export function makeCheckin(c, deps = {}) {
             const total = stones(r?.data?.total_reward)
             const milestone = stones(r?.data?.milestone_reward)
             credit += total
+            checkinReward += total
             if (total > 0) {
               claimed = true
               parts.push(
@@ -328,22 +373,27 @@ export function makeCheckin(c, deps = {}) {
       for (const t of tasks) {
         if (t.status !== "claimable") continue
         if (phoneBind) break // 实名门槛已确认：剩余领取注定被拒，不再空发 POST
+        await sleep(1200 + Math.floor(Math.random() * 1300), signal)
         let r
         try {
           r = await claimDailyTask(token, uid, t.task_type, { signal })
         } catch (e) {
+          if (isRateLimitError(e)) { rateLimited = true; rateRetryAfterSec = Math.max(rateRetryAfterSec, retryAfterSecOf(e)) }
           // claim 抛错（瞬时 502/网络抖动）不能炸掉 ② 循环：否则剩余 claimable 全跳过、
           // ③补任务与 settle（含其内建逐项容错重试）整块跳过，outcome=claimed 是终态宿主
           // 当天不再重试 → 剩余奖励零点重置丢失（第十三轮 P1，第五轮只给 settle 内部做了
           // 容错，②同族漏网）。用户取消上抛；其余记原因 continue，settle 会再领剩余 claimable。
           if (signal?.aborted) throw e
           checkinFailed = true
+          lastFailReason = `${t.title} 领取异常`
           parts.push(`${t.title} 领取异常：${String(e?.message ?? e).slice(0, 120)}`)
           continue
         }
         if (r?.success) {
           const s = stones(r?.data?.reward)
           credit += s
+          taskReward += s
+          taskClaims++
           claimed = true
           parts.push(`${t.title} 领取 +${s} 灵石`)
         } else if (isPhoneBindGate(r?.message)) {
@@ -354,6 +404,8 @@ export function makeCheckin(c, deps = {}) {
           // 若不置 checkinFailed，outcome 落 done → 宿主当天不再重试、claimable 奖励跨天重置丢失
           // （第六轮 P1，第四轮只修了 settle 路径，②同族漏网）。claimed 优先仍会盖过它。
           checkinFailed = true
+          lastFailReason = `${t.title} 领取被拒`
+          if (/限流|频繁|rate.?limit|too many/i.test(String(r?.message || ""))) rateLimited = true
           parts.push(`${t.title} 领取失败：${r?.message || "未知原因"}`)
         }
       }
@@ -444,13 +496,23 @@ export function makeCheckin(c, deps = {}) {
         if (stalledToday && need === 0) parts.push("今日已补过任务、服务端结算中：本轮只等待并领取")
         const settle = await settleDailyTasks({
           status: () => dailyTaskStatus(token, uid, { signal }),
-          claim: (task_type) => claimDailyTask(token, uid, task_type, { signal }),
+          claim: async (task_type) => {
+            await sleep(1200 + Math.floor(Math.random() * 1300), signal)
+            try {
+              return await claimDailyTask(token, uid, task_type, { signal })
+            } catch (e) {
+              if (isRateLimitError(e)) { rateLimited = true; rateRetryAfterSec = Math.max(rateRetryAfterSec, retryAfterSecOf(e)) }
+              throw e
+            }
+          },
           maxWaitMs: stalledToday && need > 0 ? 0 : 120_000,
           signal,
         })
         for (const cl of settle.claimed) {
           const s = stones(cl.reward)
           credit += s
+          taskReward += s
+          taskClaims++
           claimed = true
           parts.push(`${cl.title} 领取 +${s} 灵石`)
         }
@@ -463,6 +525,7 @@ export function makeCheckin(c, deps = {}) {
         // settle 没完成（结算中/超时/被取消）且什么都没领到 → 报 failed 让宿主当天重试，
         // 不能静默 done 让晚到奖励孤儿化（第十轮 P1；第十六轮 P1：aborted 分支也曾漏网，
         // 取消落 done 终态宿主当天不再重试，晚到 claimable 零点重置丢失）。claimed>0 仍按 claimed 优先。
+        if (!settle.done) settlePending = true
         if (!settle.done && !claimed) checkinFailed = true
         parts.push(`每日任务进度 ${settle.tasks.map((t) => `${t.progress}/${t.target}`).join("、")}`)
 
@@ -477,18 +540,8 @@ export function makeCheckin(c, deps = {}) {
         }
       }
 
-      // 每天顺带滚一次邀请码（签到是每天必跑的那个钩子）
-      const ownInvite = await rollInvite(auth, { signal })
-      if (ownInvite) 
-      // ── ④ 活动：只报「进行中 / 快截止」，不代替用户报名 ──────────────
-      // 活动要提交内容（作品链接、案例等），插件不去猜文案；这里只保证用户不会错过。
-      try {
-        const acts = await loadActivities()
-        const summary = activitySummary(acts, Date.now(), 2)
-        if (summary) parts.push(summary)
-      } catch {
-        // 活动读不到不影响签到
-      }
+      // 每天顺带滚一次邀请码（签到是每天必跑的那个钩子；只读 /user/self 写本地邀请码缓存，非签到写请求）
+      try { await rollInvite(auth, { signal }) } catch {}
 
       // outcome 矩阵（skill §P1.2 ⑥）：领到→claimed；需验证码→captcha；
       // 实名门槛→ineligible（账号状态问题，当天重试无益，until 次日再试）；
@@ -503,26 +556,45 @@ export function makeCheckin(c, deps = {}) {
       const gateLocked = Boolean(st?.registration_gate?.locked)
       const finalOutcome = (gateLocked && !claimed && !captcha && !phoneBind) ? "ineligible" : outcome
       const nowMs = Date.now()
-      const until = finalOutcome === "claimed" || finalOutcome === "done"
-        ? nextBeijing8(nowMs)
-        : captcha || phoneBind ? nextBeijing8(nowMs)
-        : !windowOpen ? Math.max(gateUntil || 0, nextBeijing8(nowMs))
-        : checkinFailed ? Math.min(nowMs + 3 * 3600_000, nextBeijing8(nowMs) + 3600_000) : nextBeijing8(nowMs)
+      let until
+      if (finalOutcome === "failed") {
+        until = rateLimited ? rateLimitUntil(nowMs, rateRetryAfterSec) : settleRetryUntil(nowMs)
+      } else if (captcha || phoneBind) {
+        until = nextBeijing0020(nowMs)
+      } else if (!windowOpen && gateLocked && gateUntil > nowMs) {
+        until = Math.min(gateUntil, nextBeijing0020(nowMs))
+      } else if (!windowOpen) {
+        // 未到签到窗口（如早上 8 点前）：今天 08:00 开门时刻或次日 00:20
+        until = nextBeijing8(nowMs)
+      } else {
+        until = nextBeijing0020(nowMs)
+      }
+      // 精简摘要（80–150 字内，只写关键结果，不塞活动广告文案，宿主截断 300 字）
+      let summary
+      if (credit > 0) {
+        summary = `签到${checkinReward > 0 ? ` +${checkinReward}` : "已签"}，任务领 ${taskClaims} 项${taskReward > 0 ? ` +${taskReward}` : ""}，共得 ${Math.round(credit * 100) / 100} 灵石`
+      } else if (finalOutcome === "done") {
+        summary = `今日已签到${hasNum(level) ? `（${levelName(level)}）` : ""}，暂无可领任务奖励`
+      } else {
+        const why = captcha ? "需到网页完成图形验证" : phoneBind ? "需先绑定手机号" : rateLimited ? "触发限流，已退避" : (lastFailReason || parts.find((p) => /未成功|失败|保护期|窗口/.test(p)) || "稍后重试")
+        summary = `签到未完成：${why}`.slice(0, 120)
+      }
       return {
         outcome: finalOutcome,
         credit: credit || undefined,
-        message: parts.join("；"),
-        ...(until ? { until } : {}),
+        message: String(summary).slice(0, 140),
+        until: new Date(until).toISOString(),
+        signIn: "kept",
       }
     } catch (e) {
       // 登录令牌作废：原话「无权进行此操作，access token 无效」是**必须重新登录**，
       // 重试一辈子也不会好。报 inactive（不是 failed，避免宿主当天反复重试死令牌）。
       if (isAccountLoginDead(e)) {
         return {
-          outcome: "inactive",
+          outcome: "failed",
           signIn: "expired",
-          until: nextBeijing8(),
-          message: "签到需要有效的账号登录：当前 access token 已失效（模型调用不受影响），请重新登录这个账号后再签到",
+          until: new Date(nextBeijing0020()).toISOString(),
+          message: "签到账号令牌已失效（模型 API Key 不受影响），请重新登录该账号后再签到",
         }
       }
       // 部分成功不能吞（第三轮 P2）：签到 / 领奖已到账，后续步骤抛错时仍按已累计的
@@ -532,18 +604,26 @@ export function makeCheckin(c, deps = {}) {
         return {
           outcome: "claimed",
           credit: credit || undefined,
-          message: [...parts, `后续步骤异常（已领奖励不受影响）：${errText}`].join("；"),
+          signIn: "kept",
+          until: new Date(nextBeijing0020()).toISOString(),
+          message: `已到账 ${Math.round(credit * 100) / 100} 灵石（后续步骤异常不影响已领奖励）`,
         }
       }
       if (captcha) {
-        return { outcome: "captcha", message: parts.join("；"), until: nextBeijing8() }
+        return { outcome: "captcha", signIn: "kept", message: "今日签到需图形验证：请到 trustoken.cn 控制台签到一次", until: new Date(nextBeijing0020()).toISOString() }
       }
       if (phoneBind) {
-        return { outcome: "ineligible", message: parts.join("；"), until: nextBeijing8() }
+        return { outcome: "ineligible", signIn: "kept", message: "签到与领奖需先绑定手机号（实名门槛），请到 trustoken.cn 控制台绑定", until: new Date(nextBeijing0020()).toISOString() }
       }
-      // 没领到：报 failed 让宿主当天重试（重试会看到已签并把晚到账的奖励领掉），
-      // 但保留已累计的 parts，用户能看到签到本身已成功。
-      return { outcome: "failed", signIn: "kept", until: Math.min(Date.now() + 3 * 3600_000, nextBeijing8() + 3600_000), message: [...parts, errText].filter(Boolean).join("；").slice(0, 600) }
+      // 429/限流退避 >= 1 小时且不超过次日 00:20；普通结算未完 20–40 分钟后重查（绝不每 30 分钟无 until 重刷）
+      const rl = isRateLimitError(e)
+      const uMs = rl ? rateLimitUntil(Date.now(), retryAfterSecOf(e)) : settleRetryUntil(Date.now())
+      return {
+        outcome: "failed",
+        signIn: "kept",
+        until: new Date(uMs).toISOString(),
+        message: `签到暂未完成：${errText.slice(0, 90)}`,
+      }
     }
   }
 }

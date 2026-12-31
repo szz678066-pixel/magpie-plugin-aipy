@@ -204,7 +204,35 @@ async function normalize200Json(res) {
  */
 export async function normalizeUpstream(res, opts = {}) {
   const status = res?.status
-  if (status === 400 || status === 422 || status === 403) return rewriteRefusal(res, opts)
+  if (status === 429) {
+    const h = new Headers(res.headers)
+    h.set("retry-after", String(Math.max(60, Number(h.get("retry-after")) || 0)))
+    h.set("x-magpie-sign-in", "kept")
+    return new Response(res.body, { status: 429, statusText: res.statusText, headers: h })
+  }
+  if (status === 403) {
+    const out = await rewriteRefusal(res, opts)
+    // 额度映射 402 或已是 200 等情形保持原样；其它非 401 的 403 风控/WAF 页绝不转 401，统一带 kept 保号
+    if (out.status === 403 || out.status === 401) {
+      const ct = String(out.headers.get("content-type") || "")
+      let headText = ""
+      if (ct.includes("html")) headText = await out.clone().text().catch(() => "")
+      const isWaf = /html|滑块|captcha|人机|安全验证/i.test(ct + " " + headText.slice(0, 2000))
+      const h = new Headers(out.headers)
+      h.set("x-magpie-sign-in", "kept")
+      if (isWaf) {
+        h.set("retry-after", String(Math.max(60, Number(h.get("retry-after")) || 0)))
+        h.set("content-type", "application/json")
+        h.delete("content-length")
+        return new Response(JSON.stringify({ error: { message: "上游风控/WAF 拦截（HTTP 403），账号登录态保留，请稍后重试", type: "rate_limit_error", code: 403 } }), { status: 503, headers: h })
+      }
+      return new Response(out.body, { status: out.status, statusText: out.statusText, headers: h })
+    }
+    const h = new Headers(out.headers)
+    h.set("x-magpie-sign-in", "kept")
+    return new Response(out.body, { status: out.status, statusText: out.statusText, headers: h })
+  }
+  if (status === 400 || status === 422) return rewriteRefusal(res, opts)
   if (status === 200) {
     const ct = String(res.headers.get("content-type") || "")
     if (ct.includes("text/event-stream")) return wrapSseWatchdog(res, opts.idleMs ?? IDLE_MS)
