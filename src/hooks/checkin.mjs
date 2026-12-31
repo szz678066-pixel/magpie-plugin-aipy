@@ -261,7 +261,8 @@ export function makeCheckin(c, deps = {}) {
       const gate = st?.task_gate
 
       if (st?.checked_in_today) {
-        parts.push(`今天已签到（本轮第 ${cycleDay} 天${hasNum(level) ? `，${levelName(level)}` : ""}）`)
+        const shownDay = cycleDay > 0 ? cycleDay : 1
+        parts.push(`今天已签到（本轮第 ${shownDay} 天${hasNum(level) ? `，${levelName(level)}` : ""}）`)
       } else if (st?.need_captcha_today) {
         // 验证码只在网页端可解；插件不去猜、不去爆破，如实说清楚该去哪签
         captcha = true
@@ -478,8 +479,7 @@ export function makeCheckin(c, deps = {}) {
 
       // 每天顺带滚一次邀请码（签到是每天必跑的那个钩子）
       const ownInvite = await rollInvite(auth, { signal })
-      if (ownInvite) parts.push(`邀请码 ${ownInvite}`)
-
+      if (ownInvite) 
       // ── ④ 活动：只报「进行中 / 快截止」，不代替用户报名 ──────────────
       // 活动要提交内容（作品链接、案例等），插件不去猜文案；这里只保证用户不会错过。
       try {
@@ -502,7 +502,12 @@ export function makeCheckin(c, deps = {}) {
         : "done"
       const gateLocked = Boolean(st?.registration_gate?.locked)
       const finalOutcome = (gateLocked && !claimed && !captcha && !phoneBind) ? "ineligible" : outcome
-      const until = captcha || phoneBind ? nextBeijing8() : !windowOpen ? (gateUntil || nextBeijing8()) : undefined
+      const nowMs = Date.now()
+      const until = finalOutcome === "claimed" || finalOutcome === "done"
+        ? nextBeijing8(nowMs)
+        : captcha || phoneBind ? nextBeijing8(nowMs)
+        : !windowOpen ? Math.max(gateUntil || 0, nextBeijing8(nowMs))
+        : checkinFailed ? Math.min(nowMs + 3 * 3600_000, nextBeijing8(nowMs) + 3600_000) : nextBeijing8(nowMs)
       return {
         outcome: finalOutcome,
         credit: credit || undefined,
@@ -515,6 +520,8 @@ export function makeCheckin(c, deps = {}) {
       if (isAccountLoginDead(e)) {
         return {
           outcome: "inactive",
+          signIn: "expired",
+          until: nextBeijing8(),
           message: "签到需要有效的账号登录：当前 access token 已失效（模型调用不受影响），请重新登录这个账号后再签到",
         }
       }
@@ -536,7 +543,7 @@ export function makeCheckin(c, deps = {}) {
       }
       // 没领到：报 failed 让宿主当天重试（重试会看到已签并把晚到账的奖励领掉），
       // 但保留已累计的 parts，用户能看到签到本身已成功。
-      return { outcome: "failed", message: [...parts, errText].filter(Boolean).join("；").slice(0, 600) }
+      return { outcome: "failed", signIn: "kept", until: Math.min(Date.now() + 3 * 3600_000, nextBeijing8() + 3600_000), message: [...parts, errText].filter(Boolean).join("；").slice(0, 600) }
     }
   }
 }

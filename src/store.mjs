@@ -26,7 +26,9 @@ import { join } from "node:path"
 const PREFIX = "plugin-store"
 
 function cacheDir() {
-  return join(homedir(), ".cache", "magpie")
+  return (process.env.AIPY_CACHE_DIR || process.env.AIPY_DATA_DIR)
+    ? join(process.env.AIPY_CACHE_DIR || process.env.AIPY_DATA_DIR, "cache")
+    : "D:/MagpieData/aipy/cache"
 }
 
 /**
