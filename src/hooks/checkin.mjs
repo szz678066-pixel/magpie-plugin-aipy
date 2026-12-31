@@ -426,25 +426,7 @@ export function makeCheckin(c, deps = {}) {
                 parts.push(`用最低价 ${CHEAPEST_MODEL} 在 AiPy 建了 ${local.created} 个任务（会话）`)
               } else {
                 parts.push(`AiPy 本机任务不可用（${local.reason}）`)
-                // filler 兜底（主人要求保留；实测不推进进度，只作尽力而为）
-                if (apiKey) {
-                  for (let i = 0; i < need; i++) {
-                    if (signal?.aborted) break
-                    try {
-                      await chatOnce(apiKey, {
-                        model: CHEAPEST_MODEL,
-                        content: `只回复 OK（${i + 1}）`,
-                        max_tokens: 4,
-                        signal,
-                        headers: {
-                          "Aipy-Task-ID": `${taskId()}/2.1.1`,
-                          "Aipy-Task-Depth": "0",
-                          "Aipy-Task-Type": "task",
-                        },
-                      })
-                    } catch {}
-                  }
-                }
+                // v1.1: 移除 filler 兜底请求（实测不计任务进度，纯白烧灵石）
               }
             }
           }
