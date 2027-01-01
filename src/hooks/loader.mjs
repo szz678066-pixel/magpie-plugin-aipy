@@ -13,7 +13,7 @@
 
 import { BASE } from "../context.mjs"
 import { replayableBody } from "../status.mjs"
-import { normalizeUpstream, TTFB_MS } from "../relay.mjs"
+import { normalizeUpstream, TTFB_MS, wrapUsageGuard } from "../relay.mjs"
 import { AIPY_UA } from "../ua.mjs"
 import { upstreamIdOf } from "../models.mjs"
 import { mkdirSync, appendFileSync } from "node:fs"
@@ -64,6 +64,19 @@ async function buildCleanBodyAndHeaders(input, init, apiKey) {
   h.set("user-agent", AIPY_UA)
   const url = typeof input === "string" || input instanceof URL ? String(input) : input.url
   return { url, body, headers: h }
+}
+
+
+async function extractBodyForUsage(input, init) {
+  try {
+    const raw = init?.body
+    if (typeof raw === "string") return JSON.parse(raw || "{}")
+    if (raw instanceof Uint8Array) return JSON.parse(new TextDecoder().decode(raw))
+    if (raw instanceof ArrayBuffer) return JSON.parse(new TextDecoder().decode(raw))
+    if (input instanceof Request) return JSON.parse(await input.clone().text() || "{}")
+    if (input && typeof input.clone === "function") return JSON.parse(await input.clone().text() || "{}")
+  } catch {}
+  return {}
 }
 
 function logAipyDiag(entry) {
@@ -178,12 +191,13 @@ export function makeLoader(c, deps = {}) {
             headers: { "content-type": "application/json", "retry-after": "15", "x-magpie-sign-in": "kept" },
           })
         }
-        return normalizeUpstream(res, {
+        const normed = await normalizeUpstream(res, {
           signal: init?.signal,
           resend: replayableBody(init)
             ? async () => normalizeUpstream(await fetchWithTtfb(), {})
             : undefined,
         })
+        return await wrapUsageGuard(normed, await extractBodyForUsage(input, init))
       },
     }
   }
