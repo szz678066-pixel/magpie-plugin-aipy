@@ -20,6 +20,7 @@ import { ctx, REFRESH_LEAD_MS } from "./src/context.mjs"
 import { configureFetch } from "./src/api.mjs"
 import { setInviteOptionReader, INVITE_FIRST_OPTION } from "./src/invite.mjs"
 import { setOptionReader, MARK_RELOGIN_OPTION } from "./src/flags.mjs"
+import { aipyUserAgent } from "./src/ua.mjs"
 import { makeConfig } from "./src/hooks/config.mjs"
 import { makeMethods } from "./src/hooks/methods.mjs"
 import { makeRefresh } from "./src/hooks/refresh.mjs"
@@ -90,8 +91,19 @@ function buildPlugin(c) {
         usage: makeUsage(c, { cardActions: input?.magpie?.cardActions === true }),
         // usage.actions 声明的按钮的执行体（契约 ⑨b）：url 只能从这里返回（https）。
         // 宿主只执行本次声明过的 id；未声明的 id 一律回失败文案，不做任何写操作。
-        action: async (_getAuth, _provider, { id } = {}) => {
-          if (id === "open_checkin") return { url: `${c.WEB}/activity-center` }
+        action: async (getAuth, _provider, { id } = {}) => {
+          if (id === "open_checkin") {
+            try {
+              const auth = typeof getAuth === "function" ? await getAuth() : null
+              const tok = auth?.access || auth?.accountToken || auth?.refresh || ""
+              const uid = auth?.uid || auth?.accountId || ""
+              const { openCheckinInChrome } = await import("./src/open-checkin.mjs")
+              const r = await openCheckinInChrome({ url: `${c.WEB}/activity-center`, token: tok, uid, userAgent: aipyUserAgent() })
+              return { message: r.message }
+            } catch (e) {
+              return { message: `打开签到页失败：${String(e?.message || e).slice(0, 160)}` }
+            }
+          }
           return { message: `未知动作 ${String(id).slice(0, 40)}` }
         },
         checkin: makeCheckin(c),
