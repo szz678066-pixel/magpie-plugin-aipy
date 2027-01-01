@@ -16,12 +16,18 @@ import { replayableBody } from "../status.mjs"
 import { normalizeUpstream, TTFB_MS } from "../relay.mjs"
 import { AIPY_UA } from "../ua.mjs"
 import { upstreamIdOf } from "../models.mjs"
+import { mkdirSync, appendFileSync } from "node:fs"
+import { join } from "node:path"
+import { cookieHeaderFor, rememberJslCookies, solveChallenge, looksLikeChallenge, absorbSetCookies, setCookiesOf } from "../jsl.mjs"
 
 function restoreRequestBody(body) {
-  if (typeof body !== "string" || !body.trim()) return body
+  const text = typeof body === "string"
+    ? body
+    : (body instanceof Uint8Array ? new TextDecoder().decode(body) : (Buffer.isBuffer(body) ? body.toString("utf8") : null))
+  if (typeof text !== "string" || !text.trim()) return body
   let parsed
   try {
-    parsed = JSON.parse(body)
+    parsed = JSON.parse(text)
   } catch {
     return body
   }
@@ -31,18 +37,42 @@ function restoreRequestBody(body) {
   return JSON.stringify({ ...parsed, model: upstream })
 }
 
-function restoreInit(init) {
-  if (!init) return init
-  const body = restoreRequestBody(init.body)
-  return body === init.body ? init : { ...init, body }
+async function buildCleanBodyAndHeaders(input, init, apiKey) {
+  // 1) 提取原始请求体（兼容 string / Buffer / Uint8Array / ReadableStream / Request 自带 body）
+  let rawBody = init?.body
+  if (rawBody === undefined && input instanceof Request && (init?.method ?? input.method ?? "POST").toUpperCase() !== "GET") {
+    try { rawBody = await input.clone().text() } catch { rawBody = undefined }
+  }
+  const body = restoreRequestBody(rawBody)
+
+  // 2) 头：以插件 loader 的官方 UA + 网关 apiKey 为准，剔除客户端透传的 authorization / x-api-key / host 等污染
+  const h = new Headers()
+  const srcH = (input instanceof Request ? input.headers : undefined)
+  if (srcH) for (const [k, v] of srcH.entries()) h.set(k, v)
+  if (init?.headers) {
+    const ih = new Headers(init.headers)
+    for (const [k, v] of ih.entries()) h.set(k, v)
+  }
+  h.set("content-type", h.get("content-type") || "application/json")
+  h.set("authorization", `Bearer ${apiKey}`)
+  h.delete("x-api-key")
+  h.delete("host")
+  h.delete("content-length")
+  h.delete("connection")
+  h.delete("x-forwarded-for")
+  h.delete("x-real-ip")
+  h.set("user-agent", AIPY_UA)
+  const url = typeof input === "string" || input instanceof URL ? String(input) : input.url
+  return { url, body, headers: h }
 }
 
-function restoreRequest(input, init) {
-  if (input instanceof Request) {
-    const body = restoreRequestBody(init?.body)
-    return body === init?.body ? { input, init } : { input: new Request(input, { ...init, body }), init }
-  }
-  return { input, init: restoreInit(init) }
+function logAipyDiag(entry) {
+  try {
+    const dir = process.env.AIPY_STATE_DIR || "D:/MagpieData/aipy"
+    mkdirSync(dir, { recursive: true })
+    const line = JSON.stringify({ t: new Date().toISOString(), ...entry }) + "\n"
+    appendFileSync(join(dir, "loader-diag.jsonl"), line)
+  } catch {}
 }
 
 export function makeLoader(c, deps = {}) {
@@ -94,8 +124,10 @@ export function makeLoader(c, deps = {}) {
             // fetchImpl 同步抛错（或 AbortSignal.any 对非法 signal 抛 TypeError）也必须走 finally
             // 清 timer/listener：否则 ttfb 定时器挂着、timeout promise 无 handler 拒绝 →
             // unhandledRejection（Node 默认崩进程；生产 ttfbMs=180s）。故 fetchImpl 调用挪进 try（第十六轮 P2）。
-            const restored = restoreRequest(input, init)
-            const p = fetchImpl(restored.input, { ...restored.init, signal })
+            const clean = await buildCleanBodyAndHeaders(input, init, apiKey)
+            const jar = cookieHeaderFor(clean.url)
+            if (jar) clean.headers.set("cookie", jar)
+            const p = fetchImpl(clean.url, { method: (init?.method || (input instanceof Request ? input.method : "POST")).toUpperCase(), headers: clean.headers, body: clean.body, redirect: "manual", signal })
             // 超时/取消先结算后，底层 fetch 可能晚 reject（吞掉防 unhandledRejection）或晚 resolve：
             // 晚到的 Response body 既不消费也不取消会泄漏流/连接，已 abort 时主动 cancel（第十轮 P2）。
             p.then((r) => { if (ctl.signal.aborted || init?.signal?.aborted) { try { r?.body?.cancel?.().catch(() => {}) } catch {} } }, () => {})
@@ -118,11 +150,36 @@ export function makeLoader(c, deps = {}) {
             if (onAbort) init.signal.removeEventListener("abort", onAbort)
           }
         }
-        const res = await fetchWithTtfb()
+        let res = await fetchWithTtfb()
+        // 加速乐 521 / JS 挑战页：若返回 HTML 挑战脚本，求解 cookie 后原地重试最多 3 轮
+        for (let jslRound = 0; jslRound < 3 && res.status === 521; jslRound++) {
+          const ct = String(res.headers.get("content-type") || "")
+          const txt = await res.clone().text().catch(() => "")
+          if (!ct.includes("html") && !looksLikeChallenge(txt) && !txt.trimStart().startsWith("<")) {
+            logAipyDiag({ ev: "nonjson-521", status: res.status, url: String(typeof input === "string" ? input : input?.url), hdrs: Object.fromEntries(res.headers.entries()), body: txt.slice(0, 600) })
+            break
+          }
+          absorbSetCookies(String(typeof input === "string" ? input : input?.url), setCookiesOf(res))
+          const solved = solveChallenge(txt, { userAgent: AIPY_UA, url: String(typeof input === "string" ? input : input?.url) })
+          if (!solved.length) {
+            logAipyDiag({ ev: "jsl-unsolved-521", hdrs: Object.fromEntries(res.headers.entries()), body: txt.slice(0, 600) })
+            break
+          }
+          const u0 = String(typeof input === "string" ? input : input?.url)
+          rememberJslCookies(u0, solved)
+          logAipyDiag({ ev: "jsl-solved-retry", round: jslRound, cookies: solved.map((c) => c.name || Object.keys(c)[0]) })
+          res = await fetchWithTtfb()
+        }
+        if (res.status === 521) {
+          const t521 = await res.clone().text().catch(() => "")
+          logAipyDiag({ ev: "final-521", hdrs: Object.fromEntries(res.headers.entries()), body: t521.slice(0, 1200) })
+          return new Response(JSON.stringify({ error: { message: "爱派上游网关暂时繁忙（521 网关防护），请稍后重试或换其它模型", type: "upstream_busy", code: 521 } }), {
+            status: 503,
+            headers: { "content-type": "application/json", "retry-after": "15", "x-magpie-sign-in": "kept" },
+          })
+        }
         return normalizeUpstream(res, {
           signal: init?.signal,
-          // 重问也必须过同款 TTFB + 归一（不带 resend 防递归）：否则 resend 的
-          // 200 错误信封被当成功、403 额度被丢回原始 400、挂死无超时（第三轮 P1）。
           resend: replayableBody(init)
             ? async () => normalizeUpstream(await fetchWithTtfb(), {})
             : undefined,
