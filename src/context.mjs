@@ -122,7 +122,7 @@ export function modelEntry(id, name, vision, { apiId, rate = 0, context = 0, out
     // output 上限优先用上游 features.limit.output 实查值（第十九轮：旧代码 Math.min(384000,context)
     // 是编的——qwen3.8-flash 真实 131072 被抬到 384000 超 2.9×、kimi-k3.1-pro 真实 943718 被压到
     // 384000 少 2.5×，宿主按假上限发 max_tokens 会 400 或无谓截断）。无实查值才退保守公式。
-    limit: { context: context > 0 && context < 1_000_000 ? context : 200_000, output: output > 0 ? output : Math.min(384_000, context > 0 && context < 1_000_000 ? context : 200_000) },
+    limit: { context: context > 0 && context <= 10_000_000 ? context : 200_000, output: output > 0 ? output : 131072 },
     // 顶层两种拼写都写：config 静态读 tool_call、provider.models 动态读 toolcall。
     // 只写 capabilities.toolcall 时部分宿主路径会静默关掉工具能力（skill §5 / BUG #148 同款）。
     toolcall: true,
