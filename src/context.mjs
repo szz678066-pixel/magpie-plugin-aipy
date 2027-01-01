@@ -70,30 +70,30 @@ export const MODELS = [
   // 平台自营（倍率最低，免费额度优先跑这些）
   ["aipy-fast", "AiPy Fast", 256_000, false],
   ["aipy-chat", "AiPy Chat", 256_000, false],
-  ["auto", "Auto（动态优选）", 1_000_000, false],
+  ["auto", "Auto（动态优选）", 200_000, false],
   // DeepSeek
-  ["deepseek-flash", "DeepSeek V4.1 Flash", 1_000_000, false],
-  ["deepseek-v4-pro", "DeepSeek V4 Pro", 1_000_000, false],
-  ["deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017", 1_000_000, false],
+  ["deepseek-flash", "DeepSeek V4.1 Flash", 200_000, false],
+  ["deepseek-v4-pro", "DeepSeek V4 Pro", 200_000, false],
+  ["deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017", 200_000, false],
   // Qwen
-  ["qwen3.8-flash", "Qwen 3.8 Flash", 1_000_000, true],
-  ["qwen3.8-max", "Qwen 3.8 Max", 1_000_000, false],
-  ["qwen3.7-flash", "Qwen 3.7 Flash", 1_000_000, false],
-  ["qwen3.5-flash", "Qwen 3.5 Flash", 1_000_000, false],
+  ["qwen3.8-flash", "Qwen 3.8 Flash", 200_000, true],
+  ["qwen3.8-max", "Qwen 3.8 Max", 200_000, false],
+  ["qwen3.7-flash", "Qwen 3.7 Flash", 200_000, false],
+  ["qwen3.5-flash", "Qwen 3.5 Flash", 200_000, false],
   // 智谱 GLM
-  ["glm-4.5-air", "GLM 4.5 Air", 1_000_000, false],
-  ["glm-4.5", "GLM 4.5", 1_000_000, false],
-  ["glm-4.7", "GLM 4.7", 1_000_000, false],
-  ["glm-5.2", "GLM 5.2", 1_000_000, false],
-  ["glm-5.3", "GLM 5.3", 1_000_000, false],
-  ["glm-5.3-flash", "GLM 5.3 Flash", 1_000_000, false],
+  ["glm-4.5-air", "GLM 4.5 Air", 200_000, false],
+  ["glm-4.5", "GLM 4.5", 200_000, false],
+  ["glm-4.7", "GLM 4.7", 200_000, false],
+  ["glm-5.2", "GLM 5.2", 200_000, false],
+  ["glm-5.3", "GLM 5.3", 200_000, false],
+  ["glm-5.3-flash", "GLM 5.3 Flash", 200_000, false],
   // 豆包
   ["Doubao-Seed-2.1-Turbo", "Doubao Seed 2.1 Turbo", 256_000, false],
   ["Doubao-Seed-2.1-Pro", "Doubao Seed 2.1 Pro", 256_000, false],
   // Kimi
-  ["kimi-k3.1-pro", "Kimi K3.1 Pro", 1_048_576, false],
+  ["kimi-k3.1-pro", "Kimi K3.1 Pro", 262_144, false],
   // 混元
-  ["hy4-flash", "Hunyuan 4 Flash", 1_000_000, false],
+  ["hy4-flash", "Hunyuan 4 Flash", 200_000, false],
   // 小米 / MiniMax / 其他
   ["xiaomi/mimo-v2.5-pro", "MiMo v2.5 Pro", 256_000, false],
   ["claude-3-5-haiku-20241022", "Claude 3.5 Haiku", 200_000, false],
@@ -122,7 +122,7 @@ export function modelEntry(id, name, vision, { apiId, rate = 0, context = 0, out
     // output 上限优先用上游 features.limit.output 实查值（第十九轮：旧代码 Math.min(384000,context)
     // 是编的——qwen3.8-flash 真实 131072 被抬到 384000 超 2.9×、kimi-k3.1-pro 真实 943718 被压到
     // 384000 少 2.5×，宿主按假上限发 max_tokens 会 400 或无谓截断）。无实查值才退保守公式。
-    limit: { context: context || 1_000_000, output: output > 0 ? output : Math.min(384_000, context || 1_000_000) },
+    limit: { context: context > 0 && context < 1_000_000 ? context : 200_000, output: output > 0 ? output : Math.min(384_000, context > 0 && context < 1_000_000 ? context : 200_000) },
     // 顶层两种拼写都写：config 静态读 tool_call、provider.models 动态读 toolcall。
     // 只写 capabilities.toolcall 时部分宿主路径会静默关掉工具能力（skill §5 / BUG #148 同款）。
     toolcall: true,
