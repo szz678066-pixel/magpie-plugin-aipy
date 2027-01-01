@@ -127,13 +127,11 @@ export function buildModels(live, pricing) {
 
 /** 静态表 + 动态表合并：动态优先，静态只补「上游未出现」项（接口抖动不会把列表清空） */
 export function mergeModels(live, pricing) {
-  const out = offlineCatalog(pricing)
-  // live 里明确出现、但被 isUsable 判为不适用的（lock/vip/非 chat），静态补位不能复活它，
-  // 否则上游已锁死的模型仍留在目录里选中必报错（第八轮 P2）。整体接口失败 live=[] 时不删，按原降级。
-  for (const m of live || []) {
-    const id = exposedId(upstreamIdOf(m?.id))
-    if (id && !isUsable(m)) delete out[id]
-  }
+  // 上游 /v1/models 成功返回非空列表时，以它为准：静态表里上游已下架的模型（如 Claude 系）
+  // 继续列出只会误导用户勾选，而上游对不认识的模型会静默降级成 GLM / DeepSeek-Flash（货不对板）。
+  // 只有 live 为空（接口失败）时才退回静态兜底表。
+  if (!Array.isArray(live) || live.length === 0) return offlineCatalog(pricing)
+  const out = {}
   for (const [id, model] of Object.entries(buildModels(live, pricing))) out[id] = model
   return out
 }
