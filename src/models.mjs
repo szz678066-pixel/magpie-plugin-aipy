@@ -68,14 +68,35 @@ export function visionOf(m) {
 }
 
 /** 上下文：超过 10M 视为占位值（上游确实返回过 1e11），退回静态表 */
+export function conservativeContextFor(id) {
+  const s = String(id || "").toLowerCase()
+  if (s.includes("kimi")) return 262_144
+  if (s.includes("glm")) return 200_000
+  if (s.includes("deepseek")) return 200_000
+  if (s.includes("qwen")) return 200_000
+  if (s.includes("claude")) return 200_000
+  if (s.includes("doubao")) return 256_000
+  return 200_000
+}
+
 export function contextOf(m) {
   // 先过 hasNum：features.limit.context:true 被 Number 骗成 1（>0 且 ≤10M）→ 上下文 1 token（第十五轮 P2）。
-  const raw = m?.features?.limit?.context
-  if (hasNum(raw)) {
+  // 上游套餐把窗口虚标成 1M（1000000/1048576）时，改用按模型族的保守真实窗口，避免客户端永不压缩。
+  const candidates = [
+    m?.features?.limit?.context,
+    m?.context_window,
+    m?.context_length,
+    m?.max_input_tokens,
+  ]
+  for (const raw of candidates) {
+    if (!hasNum(raw)) continue
     const n = Number(raw)
-    if (n > 0 && n <= 10_000_000) return n
+    if (n > 0 && n < 1_000_000) return n
   }
-  return STATIC_CONTEXT.get(upstreamIdOf(m?.id)) ?? 1_000_000
+  const id = upstreamIdOf(m?.id)
+  const st = STATIC_CONTEXT.get(id)
+  if (typeof st === "number" && st > 0 && st < 1_000_000) return st
+  return conservativeContextFor(id)
 }
 
 /** 输出上限：实查上游 features.limit.output（第十九轮：旧代码编造 Math.min(384000,context)）。
@@ -105,7 +126,7 @@ export function entryFor(id, name, vision, { context, output, pricing } = {}) {
   const p = pricing?.get?.(upstreamId) ?? pricing?.get?.(id) ?? null
   return modelEntry(displayId, name, vision, {
     apiId: upstreamId,
-    context: context || STATIC_CONTEXT.get(upstreamId) || STATIC_CONTEXT.get(id) || 1_000_000,
+    context: (Number(context) > 0 && Number(context) < 1_000_000 ? Number(context) : 0) || (STATIC_CONTEXT.get(upstreamId) > 0 && STATIC_CONTEXT.get(upstreamId) < 1_000_000 ? STATIC_CONTEXT.get(upstreamId) : 0) || conservativeContextFor(upstreamId),
     output: output || 0,
     rate: rateOf(upstreamId)?.input || rateOf(id)?.input,
     free: isFree(p),
