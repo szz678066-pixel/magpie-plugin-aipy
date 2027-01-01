@@ -91,11 +91,11 @@ export function contextOf(m) {
   for (const raw of candidates) {
     if (!hasNum(raw)) continue
     const n = Number(raw)
-    if (n > 0 && n < 1_000_000) return n
+    if (n > 0 && n <= 10_000_000) return n
   }
   const id = upstreamIdOf(m?.id)
   const st = STATIC_CONTEXT.get(id)
-  if (typeof st === "number" && st > 0 && st < 1_000_000) return st
+  if (typeof st === "number" && st > 0 && st <= 10_000_000) return st
   return conservativeContextFor(id)
 }
 
@@ -126,7 +126,7 @@ export function entryFor(id, name, vision, { context, output, pricing } = {}) {
   const p = pricing?.get?.(upstreamId) ?? pricing?.get?.(id) ?? null
   return modelEntry(displayId, name, vision, {
     apiId: upstreamId,
-    context: (Number(context) > 0 && Number(context) < 1_000_000 ? Number(context) : 0) || (STATIC_CONTEXT.get(upstreamId) > 0 && STATIC_CONTEXT.get(upstreamId) < 1_000_000 ? STATIC_CONTEXT.get(upstreamId) : 0) || conservativeContextFor(upstreamId),
+    context: (Number(context) > 0 && Number(context) <= 10_000_000 ? Number(context) : 0) || (STATIC_CONTEXT.get(upstreamId) > 0 && STATIC_CONTEXT.get(upstreamId) <= 10_000_000 ? STATIC_CONTEXT.get(upstreamId) : 0) || conservativeContextFor(upstreamId),
     output: output || 0,
     rate: rateOf(upstreamId)?.input || rateOf(id)?.input,
     free: isFree(p),
